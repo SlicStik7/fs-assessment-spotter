@@ -1,0 +1,176 @@
+# CLAUDE.md: Weather-Aware Truck Routing (Spotter assessment)
+
+Project memory. Read this before changing anything. The brief (`fs-assessment-spotter (1).pdf`, kept out of git) is reproduced in full under **The brief**. **Decisions** records how we resolved its ambiguities and is binding. If code and this file disagree, fix one of them in the same change.
+
+## The brief
+
+Build a **React + Django** web app that helps a truck driver choose the safest route based on **weather, load weight and travel time**.
+
+### The user enters
+
+- Origin and destination
+- Departure date/time
+- Load weight
+
+### The app should
+
+- Generate **3 route options** using a routing API.
+- Sample weather every **10 / 25 / 50 miles**, using the truck's **estimated arrival time** at each checkpoint.
+- Calculate weather risk using the provided risk/load rules.
+- Recommend the best route, balancing **weather risk and travel time**.
+- Show all routes, checkpoints, risk levels, ETAs and route summaries on a map.
+- Show a **weather heatmap along the trip corridor** with a **0–48 hour forecast slider**.
+
+Third-party APIs may be used for routing, geocoding and weather. We do not build a routing engine.
+
+### Risk rules (as written in the brief)
+
+Thresholds to classify weather at each checkpoint:
+
+| Condition | Low         | Moderate  | High      | Severe    | No Travel |
+| --------- | ----------- | --------- | --------- | --------- | --------- |
+| Wind      | <25 mph     | 25–34     | 35–44     | 45–54     | ≥55 mph   |
+| Rain      | <0.10 in/hr | 0.10–0.25 | 0.25–0.50 | 0.50–1.00 | >1.00     |
+| Snow      | <0.5 in/hr  | 0.5–1.0   | 1.0–2.0   | 2.0–3.0   | >3.0      |
+
+### Load rules (as written)
+
+- ≥55 mph → **No Travel** for any load
+- 45–54 mph + >30,000 lb → **No Travel**
+- 35–44 mph + >40,000 lb → **Severe**
+
+### Route recommendation (as written)
+
+Prefer:
+
+1. Fewest Severe miles
+2. Fewest High miles
+3. Lowest average risk
+4. Shortest travel time
+
+### Deliverables
+
+- GitHub repository
+- Hosted application
+- 5–10 min Loom walkthrough
+
+### Evaluation weights
+
+| Weight | Area                                           |
+| ------ | ---------------------------------------------- |
+| 40%    | Routes, weather, risk and recommendation logic |
+| 40%    | UI, map and heatmap smoothness and performance |
+| 15%    | Code quality                                   |
+| 5%     | Documentation and walkthrough                  |
+
+> **Prioritize correctness and clarity over extra features.**
+
+## Decisions
+
+### Risk levels
+
+`LOW=0, MODERATE=1, HIGH=2, SEVERE=3, NO_TRAVEL=4`
+
+### Thresholds
+
+The brief's bands share their edges (0.25 in/hr appears under both Moderate and High). Resolved: **lower bounds are inclusive**.
+
+| Condition    | LOW   | MODERATE    | HIGH        | SEVERE      | NO_TRAVEL |
+| ------------ | ----- | ----------- | ----------- | ----------- | --------- |
+| Wind (mph)   | <25   | 25 – <35    | 35 – <45    | 45 – <55    | ≥55       |
+| Rain (in/hr) | <0.10 | 0.10 – <0.25 | 0.25 – <0.50 | 0.50 – 1.00 | >1.00     |
+| Snow (in/hr) | <0.5  | 0.5 – <1.0  | 1.0 – <2.0  | 2.0 – 3.0   | >3.0      |
+
+Rain and snow SEVERE include their upper bound (1.00 in/hr rain and 3.0 in/hr snow are SEVERE), because the brief writes No Travel as strictly greater than.
+
+### Wind source
+
+Wind uses **hourly wind gusts**, because they are the conservative measure. The choice lives in **one setting** so it can be switched to sustained wind without touching the risk logic.
+
+### Load rules
+
+Load rules can only **raise** the level, never lower it:
+
+- wind 45 – <55 mph and load >30,000 lb → NO_TRAVEL
+- wind 35 – <45 mph and load >40,000 lb → SEVERE
+- (≥55 mph is already NO_TRAVEL for any load, from the table.)
+
+### Checkpoint level
+
+Checkpoint level = the **worst** of the wind, rain and snow levels.
+
+### Recommendation
+
+Sort the routes by this key. Lower is better; the first route is recommended:
+
+```
+(route contains NO_TRAVEL, severe miles, high miles, mileage-weighted average risk, duration)
+```
+
+## Stack
+
+- **Backend:** Django 5 (pinned to the 5.2 LTS line) + Django REST Framework, in `/backend`. Python virtual env at `backend/.venv` (we develop on Windows).
+- **Frontend:** React + TypeScript (Vite), Tailwind CSS (v4, via `@tailwindcss/vite`), in `/frontend`.
+- **Map:** MapLibre GL through `react-map-gl` (import from `react-map-gl/maplibre`). No map key needed.
+
+## External APIs
+
+- **Mapbox Directions + Geocoding.** The token is in the backend env var `MAPBOX_TOKEN`. **The token must never be sent to the browser.** The frontend talks only to our backend, and the backend calls Mapbox.
+- **Open-Meteo forecast.** No key. Send **all coordinates in one batched request**. Units: `wind_speed_unit=mph`, `precipitation_unit=inch`.
+
+## Conventions
+
+- All routing, weather and risk logic lives in the **backend** as **pure, type-hinted, tested Python functions** in the services package `backend/routing/services/`. Keep HTTP calls to external APIs separate from the logic, so the logic can be tested without the network.
+- **Views stay thin:** validate input, call services, return the result.
+- **No database models.** SQLite is configured only because Django needs a database.
+- **Cache external API calls** with Django's cache framework (`django.core.cache`).
+- Configuration comes from environment variables (`backend/.env`, `frontend/.env`), loaded with python-dotenv on the backend. Every variable is listed in the matching `.env.example`. Never commit a `.env`.
+- Commit messages use conventional prefixes (`feat:`, `fix:`, `chore:`, `docs:`, `test:`).
+
+## Rules
+
+- Correctness and clarity come before extra features.
+- No auth, and no features beyond the brief.
+
+## Layout
+
+```
+backend/
+  config/            Django project (settings read from .env)
+  routing/           the app: urls.py, views.py
+    services/        routing, weather and risk logic
+    tests/           pytest tests
+  pytest.ini
+  requirements.txt
+frontend/
+  src/api.ts         backend client (base URL from VITE_API_BASE_URL)
+  src/App.tsx
+```
+
+## Environment variables
+
+| Variable               | Where    | Purpose                                         |
+| ---------------------- | -------- | ----------------------------------------------- |
+| `SECRET_KEY`           | backend  | Django secret key (required)                    |
+| `DEBUG`                | backend  | `True` locally, `False` when hosted             |
+| `ALLOWED_HOSTS`        | backend  | Comma-separated host names                      |
+| `CORS_ALLOWED_ORIGINS` | backend  | Comma-separated origins allowed to call the API |
+| `MAPBOX_TOKEN`         | backend  | Mapbox Directions + Geocoding (server-side only) |
+| `VITE_API_BASE_URL`    | frontend | Backend base URL, default `http://localhost:8000` |
+
+## Commands
+
+Backend (from `backend/`, PowerShell):
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest           # tests
+.\.venv\Scripts\python.exe manage.py runserver  # API on http://localhost:8000
+```
+
+Frontend (from `frontend/`):
+
+```powershell
+npm run dev     # http://localhost:5173
+npm run lint    # oxlint
+npm run build   # type-check + production build
+```

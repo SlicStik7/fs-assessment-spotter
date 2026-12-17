@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+db.sqlite3
+backend/staticfiles/
+
+# Node
+node_modules/
+dist/
+
+# Environment files (the .env.example files are committed)
+.env
+.env.*
+!.env.example
+
+# Assessment brief
+fs-assessment-spotter*.pdf
+
+# Editors, OS, local tool settings
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+.claude/settings.local.json
