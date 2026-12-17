@@ -85,7 +85,7 @@ Rain and snow SEVERE include their upper bound (1.00 in/hr rain and 3.0 in/hr sn
 
 ### Wind source
 
-Wind uses **hourly wind gusts**, because they are the conservative measure. The choice lives in **one setting** so it can be switched to sustained wind without touching the risk logic.
+Wind uses **hourly wind gusts**, because they are the conservative measure. The choice lives in **one setting**, `RISK_WIND_METRIC = "gusts"` (or `"sustained"`) in `config/settings.py`, so it can be switched to sustained wind without touching the risk logic. `risk.py` does not import Django: callers read the setting and pass it in.
 
 ### Load rules
 
@@ -94,10 +94,22 @@ Load rules can only **raise** the level, never lower it:
 - wind 45 – <55 mph and load >30,000 lb → NO_TRAVEL
 - wind 35 – <45 mph and load >40,000 lb → SEVERE
 - (≥55 mph is already NO_TRAVEL for any load, from the table.)
+- Load thresholds are strict: exactly 30,000 / 40,000 lb does not trigger a rule.
 
 ### Checkpoint level
 
 Checkpoint level = the **worst** of the wind, rain and snow levels.
+
+- `wind_level` is reported **after** the load rules.
+- `drivers` = the factor(s) whose level equals the checkpoint level; empty when the level is LOW.
+- `reasons` = one string per factor above LOW, worst first (ties in wind, rain, snow order). The wind reason mentions the load only when a load rule raised the level. Labels: "Gusts" for the gusts metric, "Wind" for sustained.
+- Negative or non-finite weather values and loads raise `ValueError`. Missing forecast data must be handled before classification, never silently treated as LOW.
+
+### Route summary
+
+- Each segment between two consecutive checkpoints gets the **worse** of its two endpoint levels (conservative). Callers include the origin and destination as checkpoints so the whole route is covered.
+- **`severe_miles` counts Severe and No Travel miles** ("Severe or worse"), so No Travel miles never make a route look better on that key. `high_miles` is High only. `miles_by_level` keeps each level separate.
+- `avg_risk` is the mileage-weighted average of the level numbers. A zero-length route uses its max level.
 
 ### Recommendation
 
@@ -106,6 +118,11 @@ Sort the routes by this key. Lower is better; the first route is recommended:
 ```
 (route contains NO_TRAVEL, severe miles, high miles, mileage-weighted average risk, duration)
 ```
+
+- Severe and high miles are rounded to whole miles, and `avg_risk` to 2 decimals, before comparing, so float noise never decides the winner.
+- Routes tied on every key keep the routing API's order.
+- The explanation comes from the first key where the winner and runner-up differ.
+- If every route contains NO_TRAVEL, we still rank and recommend the best of them, but set `travel_advised = false` with the warning "All routes cross No Travel conditions — consider delaying departure."
 
 ## Stack
 

@@ -43,6 +43,9 @@ CORS_ALLOWED_ORIGINS = env_list(
 # Used only for server-side calls to Mapbox. Never include it in a response.
 MAPBOX_TOKEN = os.environ.get("MAPBOX_TOKEN", "")
 
+# Wind value the risk rules use: "gusts" (conservative, the default) or "sustained".
+RISK_WIND_METRIC = "gusts"
+
 
 # A stateless JSON API: no admin, auth, sessions or models.
 INSTALLED_APPS = [
