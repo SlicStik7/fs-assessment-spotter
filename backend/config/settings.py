@@ -36,10 +36,17 @@ if not SECRET_KEY:
 DEBUG = env_bool("DEBUG", default=False)
 
 ALLOWED_HOSTS = env_list("ALLOWED_HOSTS", "localhost,127.0.0.1")
+# Render sets this to the service's own host name (for example truck-routing.onrender.com).
+RENDER_EXTERNAL_HOSTNAME = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+if RENDER_EXTERNAL_HOSTNAME and RENDER_EXTERNAL_HOSTNAME not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
 
 CORS_ALLOWED_ORIGINS = env_list(
     "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 )
+
+# Render terminates HTTPS at its proxy and forwards plain HTTP with X-Forwarded-Proto.
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 # Used only for server-side calls to Mapbox. Never include it in a response.
 MAPBOX_TOKEN = os.environ.get("MAPBOX_TOKEN", "")
@@ -103,8 +110,9 @@ DATABASES = {
 }
 
 # External API responses (geocoding, directions, forecasts) are cached here.
-# Development: per-process memory. Production: files in a temp folder, so every gunicorn
-# worker shares the geocoding, route and weather caches. Room for thousands of weather cells.
+# Development: per-process memory. Production: files in the temp folder (/tmp on Render),
+# so every gunicorn worker shares the geocoding, route and weather caches. Room for
+# thousands of weather cells.
 _CACHE_OPTIONS = {"MAX_ENTRIES": 20_000}
 if DEBUG:
     CACHES = {
