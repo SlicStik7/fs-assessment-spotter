@@ -189,6 +189,16 @@ Every API error is `{"error": {"code", "message"}}`. Validation errors add `"fie
 - Cache: `LocMemCache` when `DEBUG`, otherwise `FileBasedCache` in `<tempdir>/truck-routing-cache`, so gunicorn workers share it. `MAX_ENTRIES` 20,000 (Django's default of 300 would evict weather cells mid-plan). Tests force `LocMemCache`.
 - Measured live plan time (two text queries geocoded, warm): 4–6 s, mostly Mapbox. Autocomplete sends coordinates, which skips geocoding.
 
+### Frontend
+
+- **Basemap:** OpenFreeMap Positron (`https://tiles.openfreemap.org/styles/positron`), free and keyless.
+- **maplibre-gl 6 worker:** maplibre looks for `maplibre-gl-worker.mjs` next to its own module, which neither Vite's dev pre-bundle nor the production build provides. `RouteMap.tsx` imports the worker with `?url`, loads maplibre lazily (its own 1 MB chunk), calls `setWorkerUrl` on it and passes it to `<Map mapLib>`. `vite.config.ts` pre-bundles `maplibre-gl` and `react-map-gl/maplibre` together (`optimizeDeps.include`) so both use one maplibre instance.
+- **Colours and labels** for risk levels live only in `src/lib/risk.ts`: Low `#16a34a`, Moderate `#eab308`, High `#f97316`, Severe `#dc2626`, No Travel `#7e22ce`.
+- **Map layers** are GeoJSON layers built with `useMemo`: unselected routes are thin and grey, with a wide invisible hit layer for clicking. The selected route is drawn from `risk_segments` as **one** line layer with a data-driven colour; checkpoints are one circle layer. Only the origin and destination are DOM markers.
+- **Camera:** fit all routes after a plan; fit the selected route when the user picks another; fly to a checkpoint clicked in the list.
+- **Times** are shown in the browser's time zone with its short name. The departure input is a `datetime-local` value sent with the browser's offset.
+- **Place inputs:** a picked suggestion sends `{lat, lon, name}`, typed text sends `{query}`. Suggestions are fetched only when the user types (300 ms debounce), never when an example fills the form.
+
 ## Stack
 
 - **Backend:** Django 5 (pinned to the 5.2 LTS line) + Django REST Framework, in `/backend`. Python virtual env at `backend/.venv` (we develop on Windows).
@@ -386,8 +396,19 @@ backend/
   pytest.ini
   requirements.txt
 frontend/
-  src/api.ts         backend client (base URL from VITE_API_BASE_URL)
-  src/App.tsx
+  vite.config.ts     maplibre pre-bundling, vitest (TZ fixed to America/Denver)
+  src/
+    main.tsx         entry
+    App.tsx          layout, plan request state, selected route and checkpoint, server wake-up banner
+    api/types.ts     types mirroring the API contract
+    api/client.ts    fetch wrapper (VITE_API_BASE_URL), ApiError from our error shape
+    lib/risk.ts      risk colours and labels (shared with the heatmap)
+    lib/format.ts    miles, durations, local times, datetime-local -> ISO
+    lib/place.ts     place input value -> {lat, lon, name} or {query}
+    lib/styles.ts    shared input classes
+    components/      PlanForm, PlaceField (autocomplete), RecommendationBanner, RouteCard,
+                     CheckpointList, LevelChip, RiskLegend, RouteMap
+    **/*.test.ts     vitest tests for the pure helpers
 ```
 
 ## Environment variables
@@ -419,4 +440,7 @@ Frontend (from `frontend/`):
 npm run dev     # http://localhost:5173
 npm run lint    # oxlint
 npm run build   # type-check + production build
+npm test        # vitest
 ```
+
+Run `npm test` from PowerShell. From Git Bash (`/f/...`, a lower-case drive letter) every suite fails with "Cannot read properties of undefined (reading 'config')": a known vitest problem on Windows when the drive letter's case differs.
