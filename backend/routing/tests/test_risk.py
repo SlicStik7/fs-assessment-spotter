@@ -13,6 +13,7 @@ from routing.services.risk import (
     classify_snow,
     classify_wind,
     rank_routes,
+    risk_score,
     select_wind,
     summarize_route,
 )
@@ -132,6 +133,15 @@ def test_select_wind_both_metrics() -> None:
     s = sample(wind=20, gust=50)
     assert select_wind(s, "gusts") == 50
     assert select_wind(s, "sustained") == 20
+
+
+def test_gusts_metric_never_uses_less_than_the_steady_wind() -> None:
+    # Live Open-Meteo data had 8 mph wind with 6 mph gusts (gusts: preceding-hour max).
+    s = sample(wind=38, gust=30)
+    assert select_wind(s, "gusts") == 38
+    risk = classify_checkpoint(s, 10_000, "gusts")
+    assert risk.level == L.HIGH
+    assert risk.reasons == ["Gusts 38 mph → High"]
 
 
 def test_select_wind_rejects_unknown_metric() -> None:
@@ -357,3 +367,58 @@ def test_single_route() -> None:
 def test_rank_routes_rejects_empty_input() -> None:
     with pytest.raises(ValueError):
         rank_routes([])
+
+
+# --- Continuous score ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("s", "score", "level"),
+    [
+        (sample(), 0.0, L.LOW),
+        (sample(gust=12.5), 0.5, L.LOW),
+        (sample(gust=25), 1.0, L.MODERATE),  # band edge: exactly the level
+        (sample(gust=30), 1.5, L.MODERATE),
+        (sample(gust=34.99), 1.99, L.MODERATE),
+        (sample(gust=35), 2.0, L.HIGH),
+        (sample(gust=50), 3.5, L.SEVERE),
+        (sample(gust=55), 4.0, L.NO_TRAVEL),
+        (sample(gust=90), 4.0, L.NO_TRAVEL),  # capped
+        (sample(rain=0.05), 0.5, L.LOW),
+        (sample(rain=0.175), 1.5, L.MODERATE),
+        (sample(rain=0.25), 2.0, L.HIGH),
+        (sample(rain=1.00), 3.99, L.SEVERE),  # inclusive SEVERE top stays below No Travel
+        (sample(rain=1.01), 4.0, L.NO_TRAVEL),
+        (sample(snow=1.5), 2.5, L.HIGH),
+        (sample(snow=3.0), 3.99, L.SEVERE),
+    ],
+)
+def test_risk_score(s: WeatherSample, score: float, level: RiskLevel) -> None:
+    assert risk_score(s, 10_000, "gusts") == (pytest.approx(score, abs=1e-9), level)
+
+
+def test_risk_score_worst_factor_wins() -> None:
+    assert risk_score(sample(gust=30, rain=0.3, snow=0.75), 10_000, "gusts") == (
+        pytest.approx(2.2),
+        L.HIGH,
+    )
+
+
+@pytest.mark.parametrize(
+    ("gust", "load", "score", "level"),
+    [
+        (40, 40_000, 2.5, L.HIGH),  # exactly 40,000 lb: no rule
+        (40, 40_001, 3.5, L.SEVERE),  # raised a level, same place in the band
+        (50, 30_000, 3.5, L.SEVERE),
+        (50, 30_001, 4.0, L.NO_TRAVEL),
+    ],
+)
+def test_risk_score_load_rules(gust: float, load: float, score: float, level: RiskLevel) -> None:
+    assert risk_score(sample(gust=gust), load, "gusts") == (pytest.approx(score), level)
+
+
+@pytest.mark.parametrize("value", [0, 0.07, 0.1, 0.3, 0.5, 0.99, 1.0, 1.7, 2.0, 2.6, 3.0, 3.5, 24, 25, 44, 46, 60])
+def test_floor_of_score_is_the_level(value: float) -> None:
+    for s in (sample(gust=value), sample(rain=value), sample(snow=value)):
+        score, level = risk_score(s, 35_000, "gusts")
+        assert int(score) == level == classify_checkpoint(s, 35_000, "gusts").level

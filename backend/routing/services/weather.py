@@ -44,11 +44,20 @@ HOUR = timedelta(hours=1)
 HOUR_SECONDS = 3600
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
+# One session reuses TLS connections (about 1 s saved per request); its pool is sized for
+# the parallel chunk requests. Sessions are safe to share for plain GETs like these.
+_session = requests.Session()
+_session.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=MAX_PARALLEL_REQUESTS))
+
 Cell = tuple[float, float]  # (lat, lon) of the cell centre, rounded to 0.1°
 
 
 class WeatherUnavailable(Exception):
     """The forecast could not be fetched, or has no data for a requested place and hour."""
+
+
+class WeatherBusy(WeatherUnavailable):
+    """Open-Meteo answered HTTP 429: the request or daily limit was reached."""
 
 
 @dataclass(frozen=True)
@@ -182,7 +191,7 @@ def request_params(cells: Sequence[Cell]) -> dict[str, str]:
 def _fetch_chunk(cells: list[Cell]) -> dict[Cell, HourlySeries]:
     """One Open-Meteo request for up to CHUNK_SIZE cells."""
     try:
-        response = requests.get(FORECAST_URL, params=request_params(cells), timeout=TIMEOUT_SECONDS)
+        response = _session.get(FORECAST_URL, params=request_params(cells), timeout=TIMEOUT_SECONDS)
     except requests.Timeout:
         raise WeatherUnavailable(f"Open-Meteo did not respond within {TIMEOUT_SECONDS} s") from None
     except requests.RequestException as exc:
@@ -197,7 +206,7 @@ def _fetch_chunk(cells: list[Cell]) -> dict[Cell, HourlySeries]:
         logger.warning("Open-Meteo returned HTTP %s for %d locations", response.status_code, len(cells))
         reason = body.get("reason") if isinstance(body, dict) else None
         if response.status_code == 429:
-            raise WeatherUnavailable("Open-Meteo rate limit reached; try again shortly")
+            raise WeatherBusy("Open-Meteo rate limit reached; try again shortly")
         if reason:
             raise WeatherUnavailable(f"Open-Meteo rejected the request: {reason}")
         raise WeatherUnavailable(f"Open-Meteo returned HTTP {response.status_code}")

@@ -41,7 +41,7 @@ def test_connection_error_maps_to_upstream_error(mocked: responses.RequestsMock)
     [
         (401, mapbox.ConfigError),
         (403, mapbox.ConfigError),
-        (429, mapbox.UpstreamError),
+        (429, mapbox.RateLimited),  # an UpstreamError subclass
         (500, mapbox.UpstreamError),
         (503, mapbox.UpstreamError),
         (422, mapbox.UpstreamError),

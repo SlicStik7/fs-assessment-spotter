@@ -7,7 +7,10 @@ from routing.services.geo import (
     offset_perpendicular,
     path_length_km,
     point_along,
+    _segment_distance,
     resample,
+    simplify,
+    simplify_indices,
 )
 
 CHICAGO = (-87.63, 41.88)
@@ -67,3 +70,53 @@ def test_latlon_validates() -> None:
     with pytest.raises(ValueError):
         LatLon(lat=91, lon=0)
     assert LatLon(lat=41.88, lon=-87.63).lonlat == (-87.63, 41.88)
+
+
+# --- Ramer-Douglas-Peucker -----------------------------------------------------------
+
+
+def test_simplify_straight_line_keeps_only_the_ends() -> None:
+    path = [(-100.0 + i * 0.01, 40.0) for i in range(101)]
+    assert simplify(path, 0.0005) == [path[0], path[-1]]
+
+
+def test_simplify_keeps_both_ends_and_reduces_points() -> None:
+    import math
+
+    # A gentle curve with 0.0001° of noise: far fewer points, same ends, never off by more
+    # than the tolerance.
+    path = [
+        (-100.0 + i * 0.001, 40.0 + 0.2 * math.sin(i / 300) + (0.0001 if i % 3 == 0 else 0.0))
+        for i in range(2000)
+    ]
+    kept = simplify_indices(path, 0.0005)
+    assert kept[0] == 0 and kept[-1] == len(path) - 1
+    assert kept == sorted(set(kept))
+    assert len(kept) < len(path) / 10
+    simplified = [path[i] for i in kept]
+    for i, point in enumerate(path):  # every dropped point lies within tolerance of the result
+        assert min(_segment_distance(point, a, b) for a, b in zip(simplified, simplified[1:])) <= 0.0005 + 1e-12
+
+
+def test_simplify_keeps_corners_above_the_tolerance() -> None:
+    path = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0)]
+    assert simplify(path, 0.0005) == path
+    assert simplify([(0.0, 0.0), (1.0, 0.0004), (2.0, 0.0)], 0.0005) == [(0.0, 0.0), (2.0, 0.0)]
+
+
+@pytest.mark.parametrize("n", [0, 1, 2])
+def test_simplify_short_paths(n: int) -> None:
+    path = [(float(i), 0.0) for i in range(n)]
+    assert simplify(path, 0.0005) == path
+
+
+def test_simplify_deep_split_does_not_hit_the_recursion_limit() -> None:
+    # A zigzag keeps every point and splits one point at a time: 1,500 levels deep, past
+    # Python's default recursion limit of 1,000. The iterative version doesn't care.
+    path = [(i * 0.001, 0.001 * (i % 2)) for i in range(1_500)]
+    assert len(simplify_indices(path, 0.0005)) == 1_500
+
+
+def test_simplify_rejects_negative_tolerance() -> None:
+    with pytest.raises(ValueError):
+        simplify([(0.0, 0.0)], -1)

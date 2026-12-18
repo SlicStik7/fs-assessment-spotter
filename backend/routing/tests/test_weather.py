@@ -340,3 +340,9 @@ def test_hourly_series_beyond_the_forecast_raises(mocked: responses.RequestsMock
 def test_hourly_series_needs_at_least_one_hour() -> None:
     with pytest.raises(ValueError):
         get_hourly_series([(41.88, -87.63)], NOW, hours=0)
+
+
+def test_rate_limit_is_weather_busy(mocked: responses.RequestsMock) -> None:
+    mocked.add(responses.GET, FORECAST_URL, status=429, json={"error": True, "reason": "Too many requests"})
+    with pytest.raises(weather.WeatherBusy):
+        get_samples([(41.88, -87.63, NOW)])

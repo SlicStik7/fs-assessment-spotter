@@ -15,8 +15,9 @@ from routing.services.directions import (
     get_route_options,
     parse_route,
     route_label,
+    via_points,
 )
-from routing.services.geo import LatLon, LonLat, distance_km
+from routing.services.geo import LatLon, LonLat, distance_km, point_along
 
 DIRECTIONS_URL = re.compile(r"https://api\.mapbox\.com/directions/v5/mapbox/driving/.*")
 
@@ -65,6 +66,16 @@ def points_in(request) -> list[LonLat]:
 
 def params_of(request) -> dict[str, str]:
     return {k: v[0] for k, v in parse_qs(urlsplit(request.url).query).items()}
+
+
+def expected_vias(primary: list[LonLat] = STRAIGHT) -> list[LonLat]:
+    """The via candidates in judging order: 12% left, 12% right, 25% left, 25% right."""
+    straight_km = distance_km(ORIGIN.lonlat, DESTINATION.lonlat)
+    return via_points(point_along(primary, 0.5), ORIGIN.lonlat, DESTINATION.lonlat, straight_km)
+
+
+def same_point(a: LonLat, b: LonLat) -> bool:
+    return abs(a[0] - b[0]) < 1e-5 and abs(a[1] - b[1]) < 1e-5
 
 
 def through_via(request) -> dict[str, Any]:
@@ -195,31 +206,37 @@ def test_one_route_is_filled_with_via_waypoint_routes(mocked: responses.Requests
         assert params["alternatives"] == "false"
         assert params["max_weight"] == "31.75"
 
-    # The via points sit about 12% of the straight-line distance off the midpoint,
-    # one on each side.
+    # The two 12% candidates went out (in parallel, so in either order): about 12% of the
+    # straight-line distance off the midpoint, one on each side.
+    left, right = expected_vias()[:2]
+    requested = [points_in(r)[1] for r in vias]
+    assert any(same_point(p, left) for p in requested) and any(same_point(p, right) for p in requested)
     straight_km = distance_km(ORIGIN.lonlat, DESTINATION.lonlat)
-    via_points = [points_in(r)[1] for r in vias]
-    left, right = via_points
     assert distance_km(left, right) == pytest.approx(2 * 0.12 * straight_km, rel=0.05)
     assert left[1] < right[1]  # facing west, left is south
 
 
 def test_overlapping_candidate_is_dropped(mocked: responses.RequestsMock) -> None:
     primary = mapbox_route(STRAIGHT, 54_000, "I-80")
-    calls = {"n": 0}
+    left_12, right_12, left_25, right_25 = expected_vias()
 
-    def first_one_snaps_back(request):
-        calls["n"] += 1
-        if calls["n"] == 1:  # Mapbox snapped the via point back onto the same highway
+    def left_12_snaps_back(request):
+        if same_point(points_in(request)[1], left_12):  # Mapbox snapped it back onto the highway
             return ok(primary)
         return through_via(request)
 
-    directions_mock(mocked, ok(primary), first_one_snaps_back)
+    directions_mock(mocked, ok(primary), left_12_snaps_back)
     result = get_route_options(ORIGIN, DESTINATION, DEPART, 35_000)
 
     assert len(result.routes) == 3
     assert not result.fewer_than_three
-    assert len(via_requests(mocked)) == 3  # 12% left dropped, 12% right and 25% left kept
+    # Wave 1: 12% left (dropped) and 12% right (kept). Wave 2: both 25% points go out, and
+    # 25% left is kept because candidates are judged in a fixed order, whatever answers first.
+    assert len(via_requests(mocked)) == 4
+    via_geometries = [r.geometry for r in result.routes if r.source == "via_waypoint"]
+    assert any(same_point(p, right_12) for p in via_geometries[0] + via_geometries[1])
+    assert any(same_point(p, left_25) for p in via_geometries[0] + via_geometries[1])
+    assert not any(same_point(p, right_25) for g in via_geometries for p in g)
 
 
 def test_fewer_than_three_when_no_distinct_route(mocked: responses.RequestsMock) -> None:
@@ -243,7 +260,7 @@ def test_two_mapbox_routes_need_one_via_route(mocked: responses.RequestsMock) ->
     )
     result = get_route_options(ORIGIN, DESTINATION, DEPART, 35_000)
     assert [r.source for r in result.routes].count("via_waypoint") == 1
-    assert len(via_requests(mocked)) == 1
+    assert len(via_requests(mocked)) == 2  # one wave: both 12% points, the left one kept
 
 
 def test_no_route_raises(mocked: responses.RequestsMock) -> None:

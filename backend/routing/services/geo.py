@@ -159,3 +159,46 @@ def fraction_near(
         (p for other in others for p in resample(other, radius_km / 4)), radius_km
     )
     return sum(grid.has_point_within(s) for s in samples) / len(samples)
+
+
+def simplify_indices(path: Sequence[LonLat], tolerance_deg: float) -> list[int]:
+    """Ramer-Douglas-Peucker: indices of the points to keep, always both ends.
+
+    Distances are planar, in degrees, to the segment between the kept neighbours. Iterative,
+    so routes with tens of thousands of points never hit the recursion limit.
+    """
+    if tolerance_deg < 0:
+        raise ValueError("tolerance_deg must be >= 0")
+    n = len(path)
+    if n <= 2:
+        return list(range(n))
+    keep = [False] * n
+    keep[0] = keep[-1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        first, last = stack.pop()
+        farthest, farthest_distance = -1, tolerance_deg
+        for i in range(first + 1, last):
+            d = _segment_distance(path[i], path[first], path[last])
+            if d > farthest_distance:
+                farthest, farthest_distance = i, d
+        if farthest != -1:
+            keep[farthest] = True
+            stack.append((first, farthest))
+            stack.append((farthest, last))
+    return [i for i, kept in enumerate(keep) if kept]
+
+
+def simplify(path: Sequence[LonLat], tolerance_deg: float) -> list[LonLat]:
+    """The path with Ramer-Douglas-Peucker simplification applied."""
+    return [path[i] for i in simplify_indices(path, tolerance_deg)]
+
+
+def _segment_distance(p: LonLat, a: LonLat, b: LonLat) -> float:
+    """Planar distance from p to the segment a-b, in degrees."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return math.hypot(p[0] - a[0], p[1] - a[1])
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length_sq))
+    return math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy))

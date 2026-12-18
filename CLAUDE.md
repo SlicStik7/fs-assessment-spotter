@@ -85,7 +85,7 @@ Rain and snow SEVERE include their upper bound (1.00 in/hr rain and 3.0 in/hr sn
 
 ### Wind source
 
-Wind uses **hourly wind gusts**, because they are the conservative measure. The choice lives in **one setting**, `RISK_WIND_METRIC = "gusts"` (or `"sustained"`) in `config/settings.py`, so it can be switched to sustained wind without touching the risk logic. `risk.py` does not import Django: callers read the setting and pass it in.
+Wind uses **hourly wind gusts**, because they are the conservative measure, and never less than the steady wind: under `"gusts"` the value is **max(gust, steady wind)**. Open-Meteo gives gusts as the preceding hour's maximum but steady wind at the hour itself, so live data does contain gusts below the steady wind (8 mph wind, 6 mph gusts). The reason label stays "Gusts". The choice lives in **one setting**, `RISK_WIND_METRIC = "gusts"` (or `"sustained"`) in `config/settings.py`, so it can be switched to sustained wind without touching the risk logic. `risk.py` does not import Django: callers read the setting and pass it in.
 
 ### Load rules
 
@@ -145,6 +145,50 @@ Simplifications: no 14 h on-duty window (11 h driving + 0.5 h break fits in it a
 
 `validate_departure` (`services/departure.py`) accepts a timezone-aware departure from now − 1 h to now + 5 days (both inclusive) and returns it in UTC. Otherwise it raises `InvalidDeparture` (a `ValueError`) with a message naming the allowed window. Five days keeps the trip plus the 48 h heatmap inside Open-Meteo's 16-day forecast.
 
+### Plan
+
+- `services/plan.py` runs: resolve places (a `query` is geocoded, first result) → reject if under 1 mile apart → `get_route_options` → `build_checkpoints` per route → **one** `get_samples` call for every checkpoint of every route → `classify_checkpoint` → `summarize_route` → `rank_routes`.
+- **Ranking uses door-to-door time** (`elapsed_seconds`, HOS breaks included when applied) as "travel time", because that is when the truck arrives.
+- **Map geometry** is simplified with Ramer–Douglas–Peucker (`geo.simplify_indices`, tolerance 0.0005°, about 50 m, planar, iterative). All calculations use the full geometry. Measured: about 10,000 points become 450–750.
+- **`risk_segments`**: one piece per consecutive pair of checkpoints, from the first checkpoint's exact position, through the kept route points between them, to the second. A piece's level is the worse of its two checkpoints (the `summarize_route` rule), so per-level piece miles add up to `miles_by_level`. Route points within 1e-6 mi of a checkpoint are left out, since the checkpoint marks that spot.
+- **`corridor`**: each route resampled every 15 km (`geo.resample`), rounded to 3 decimals, in rank order. The frontend sends it back to `/api/heatmap/`.
+- Numbers are rounded for the wire: coordinates 5 decimals, miles 2, wind 1, rain/snow 3, seconds whole, times ISO 8601 UTC with `Z`.
+
+### Heatmap
+
+- Stateless: the request carries the corridor, so any worker can answer.
+- **Grid:** lattice points (multiples of the spacing in lat and lon) within 60 km of any corridor point. Spacing starts at 0.25° and widens through 0.3, 0.4, 0.5, 0.6, 0.75, 1.0, 1.25, 1.5, 2.0° until there are at most **250 points** (Open-Meteo counts every location toward its free daily limit). Past 2.0° the request fails with `corridor_too_large`. Fixed lattices mean repeated requests reuse the same weather cells and the cache. Points are sorted by latitude, then longitude.
+- **Hours:** 49 entries, from `depart_at` rounded **down** to the hour, then +1 h each to +48 h. The value at hour H is Open-Meteo's value stamped H (covering H−1 h to H).
+- **Score** (`risk.risk_score`): per factor, its level plus the fraction of the way through the band its value falls in (wind 25 → 1.0, 30 → 1.5, 34.99 → 1.99). A load rule raises the level but keeps the fraction (40 mph with > 40,000 lb → 3.5). No Travel is 4.0. The worst factor wins. The fraction is capped at 0.99, so `floor(score)` is always the level: 1.00 in/hr rain (inclusive Severe top) scores 3.99, not 4.0.
+
+### Errors
+
+Every API error is `{"error": {"code", "message"}}`. Validation errors add `"fields"`: `{"path": ["message", ...]}`, with nested paths joined by dots (`origin.lat`). Messages are user-facing. A field message is prefixed with a readable field name ("Load weight", "Departure time", "Origin query") unless it already starts with it.
+
+| HTTP | code | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | Field validation, including a departure outside the window (`fields.depart_at`) |
+| 400 | `malformed_request` | Body is not valid JSON |
+| 400 | `same_location` | Origin and destination less than 1 mile apart |
+| 400 | `corridor_too_large` | Heatmap grid over 250 points even at 2.0° |
+| 404 | `location_not_found` | Geocoding found nothing ("Origin not found: no place matches '…'.") |
+| 404 | `no_route` | Mapbox found no drivable route |
+| 404 / 405 / 415 | `not_found` / `method_not_allowed` / `unsupported_media_type` | DRF's own errors |
+| 503 | `routing_busy` | Mapbox HTTP 429: "Routing service is busy, try again in a minute." |
+| 503 | `routing_unavailable` | Mapbox timeouts, connection errors, 5xx |
+| 503 | `service_not_configured` | No or rejected Mapbox token (details only in the log) |
+| 503 | `weather_busy` | Open-Meteo HTTP 429: "Weather service is busy, try again in a minute." |
+| 503 | `weather_unavailable` | Open-Meteo failures, missing values, ETA outside the forecast |
+| 500 | `server_error` | Anything unexpected: logged with its traceback, generic message to the client |
+
+`handler404`/`handler500` give the same shape for URLs outside the API views (when `DEBUG` is off). No traceback and no token ever reach the client.
+
+### Performance
+
+- `GZipMiddleware` (right after CORS). Measured, Chicago → Denver every 25 mi: plan 145 KB → 26 KB gzipped, heatmap 57 KB → 11 KB.
+- Cache: `LocMemCache` when `DEBUG`, otherwise `FileBasedCache` in `<tempdir>/truck-routing-cache`, so gunicorn workers share it. `MAX_ENTRIES` 20,000 (Django's default of 300 would evict weather cells mid-plan). Tests force `LocMemCache`.
+- Measured live plan time (two text queries geocoded, warm): 4–6 s, mostly Mapbox. Autocomplete sends coordinates, which skips geocoding.
+
 ## Stack
 
 - **Backend:** Django 5 (pinned to the 5.2 LTS line) + Django REST Framework, in `/backend`. Python virtual env at `backend/.venv` (we develop on Windows).
@@ -158,7 +202,7 @@ Simplifications: no 14 h on-duty window (11 h driving + 0.5 h break fits in it a
 
 ### Mapbox decisions (checked against the docs, Dec 2026)
 
-- **Client** (`services/mapbox.py`) is the only code that reads `MAPBOX_TOKEN`. It uses a 10 s timeout and maps failures to `ConfigError` (no token, or HTTP 401/403), `LocationNotFound`, `NoRouteFound` (`NoRoute`/`NoSegment` codes, which Directions returns with HTTP 200) and `UpstreamError` (timeouts, connection errors, 429, 5xx, other 4xx). requests' exceptions embed the URL and therefore the token, so they are replaced (`from None`), never chained or logged. `routing/api_errors.py` turns these into JSON: 503 (config, with no details), 404, 422 and 502.
+- **Client** (`services/mapbox.py`) is the only code that reads `MAPBOX_TOKEN`. It uses a 10 s timeout and maps failures to `ConfigError` (no token, or HTTP 401/403), `LocationNotFound`, `NoRouteFound` (`NoRoute`/`NoSegment` codes, which Directions returns with HTTP 200) and `UpstreamError` (timeouts, connection errors, 5xx, other 4xx), with its subclass `RateLimited` for 429. requests' exceptions embed the URL and therefore the token, so they are replaced (`from None`), never chained or logged. One shared `requests.Session` reuses TLS connections (measured: about 1 s saved per request). `routing/api_errors.py` turns the exceptions into the error shape under **Errors**.
 - **Geocoding v6 forward** (`/search/geocode/v6/forward`), with `country=GEOCODE_COUNTRIES` (setting, `"us,ca"`), `limit` up to 10 and `autocomplete=true`. Queries are normalized (lower-case, whitespace collapsed, `;` removed, since Mapbox rejects it). At least 3 characters after normalizing, at most 256 (Mapbox's limit). Cached 24 h by normalized query, countries and limit. `GET /api/geocode/?q=` returns `[{name, full_address, lat, lon}]`.
 - **Directions profile `mapbox/driving`** with `geometries=geojson`, `overview=full`, `annotations=distance,duration`, `steps=false`. Segment arrays are per pair of geometry points (meters, seconds), concatenated across legs.
 - **Truck weight:** the driving profile supports `max_weight` in metric tons (0–100; Mapbox defaults to 2.5 t). We send gross weight = load + `TRUCK_TARE_LB` (setting, 35,000 lb), capped at 100 t. **Limitation:** this only avoids roads with posted weight limits, and Mapbox notes its coverage varies by region. `mapbox/driving` is still a car profile: it doesn't know truck routes, hazmat rules or truck speed limits. `max_height`/`max_width` exist but we don't send them (the brief has no height input).
@@ -167,7 +211,7 @@ Simplifications: no 14 h on-duty window (11 h driving + 0.5 h break fits in it a
 - **Three routes:** the primary request uses `alternatives=true` (at most 2 alternatives, sometimes none). If fewer than 3 come back, we request via-waypoint routes:
   - Via points sit at the fastest route's midpoint (by distance), offset perpendicular to the straight origin→destination line by 12% of the straight-line distance, then 25%. Order: 12% left, 12% right, 25% left, 25% right (left = left of the direction of travel).
   - The via point goes in the middle of the coordinates with `waypoints=0;2`, so it is not a stop and the route stays one leg. Via requests use `alternatives=false`.
-  - At most 4 extra requests. `NoRoute`/`NoSegment` and upstream errors on an offset skip it.
+  - At most 4 extra requests, sent in **two parallel waves**: both 12% points, then (only if still short) both 25% points. Candidates are judged in the fixed order above whatever answers first, so the result doesn't depend on timing. A wave can fetch one candidate that isn't needed. `NoRoute`/`NoSegment` and upstream errors on an offset skip it.
   - A candidate is dropped if over 85% of its length lies within 2 km of **any existing route** (union, so a route stitched from two existing ones is not "distinct"). Measured on up to 200 evenly spaced samples against the other routes densified to 0.5 km, using a grid index.
   - Routes get ids A/B/C by duration, `source` `mapbox` or `via_waypoint`, and a label from the leg summaries. Mapbox writes them as "I 20 East, I 20", so each road is tidied ("I 20 East" → "I-20": interstates hyphenated, a trailing North/South/East/West(bound) dropped) and then de-duplicated. An empty summary falls back to "Route A". With fewer than 3 we return what we have, plus `fewer_than_three=true` and a `reason`.
   - Via routes are not limited in extra time or distance; ranking (risk first, then duration) decides whether a detour is worth it.
@@ -179,9 +223,129 @@ Simplifications: no 14 h on-duty window (11 h driving + 0.5 h break fits in it a
 - **ETA → forecast hour: round UP** to the next whole hour (14:20 → 15:00; exactly 14:00 stays 14:00), because the value stamped 15:00 covers 14:00–15:00, the time just before it.
 - **Cells:** points are rounded to 0.1° (about 11 km, half-up) and each unique cell is fetched once, across all routes and the heatmap.
 - **Cache:** each cell's hourly series for 30 min, keyed by cell and the current UTC hour. Only missing cells are fetched.
-- **Fetching:** chunks of up to 100 locations, at most 4 requests in parallel, 15 s timeout. Measured: about 1.1–1.4 s and 106 KB (compressed) for 100 locations × 386 h when warm; cold starts take 4–6 s.
+- **Fetching:** chunks of up to 100 locations, at most 4 requests in parallel, 15 s timeout, over one shared `requests.Session` (pool sized for the 4 parallel requests). Measured: about 1.1–1.4 s and 106 KB (compressed) for 100 locations × 386 h when warm; cold starts take 4–6 s. HTTP 429 raises `WeatherBusy`, a `WeatherUnavailable` subclass.
 - **Missing data:** the last few hours of the 16-day range are null in practice. A null value at a needed hour, an ETA outside the series, timeouts, HTTP errors and malformed responses all raise `WeatherUnavailable` with a clear message. Missing data is never treated as Low.
 - `get_samples([(lat, lon, eta), ...])` returns `WeatherSample`s in input order. `get_hourly_series(cells, start, hours)` returns `hours` consecutive samples per cell from the forecast hour covering `start`, for the heatmap.
+
+## API contract
+
+The frontend builds directly against this. Change the code and this section together.
+
+### `POST /api/plan/`
+
+Request (JSON):
+
+```jsonc
+{
+  "origin":      {"lat": 41.882, "lon": -87.632, "name": "Chicago, Illinois, United States"}, // from autocomplete; name optional
+  "destination": {"query": "Denver, CO"},           // or free text: geocoded, first result (3–256 chars)
+  "depart_at": "2026-12-19T06:00:00Z",              // ISO 8601 with offset; now − 1 h … now + 5 days
+  "load_lb": 35000,                                  // integer 1–80,000
+  "interval_miles": 25,                              // 10 | 25 | 50, default 25
+  "apply_hos": true                                  // default true
+}
+```
+
+A place is either `{lat, lon, name?}` or `{query}`, not both.
+
+Response 200:
+
+```jsonc
+{
+  "request": {
+    "origin":      {"name": "Chicago, Illinois, United States", "lat": 41.88195, "lon": -87.63236},
+    "destination": {"name": "Denver, Colorado, United States", "lat": 39.74173, "lon": -104.98606},
+    "depart_at": "2026-12-19T06:00:00Z", "load_lb": 35000, "interval_miles": 25, "apply_hos": true
+  },
+  "recommended_route_id": "A",
+  "recommendation_reason": "Same severe and high miles; lower average risk (0.12 vs 0.29)",
+  "travel_advised": true,
+  "warning": null,                      // "All routes cross No Travel conditions — consider delaying departure."
+  "fewer_than_three": false,
+  "fewer_than_three_reason": null,
+  "routes": [                           // rank order: routes[0] is the recommendation
+    {
+      "id": "A",                        // A/B/C by Mapbox duration (not by rank)
+      "label": "I-80, I-76",
+      "source": "mapbox",               // or "via_waypoint"
+      "rank": 1,
+      "is_recommended": true,
+      "distance_miles": 1003.1,
+      "drive_seconds": 51060,           // driving only
+      "elapsed_seconds": 88888,         // door to door, HOS breaks included when applied
+      "arrive_at": "2026-12-20T06:41:28Z",
+      "summary": {
+        "miles_by_level": [928.11, 25.0, 50.0, 0.0, 0.0],   // index = level: Low, Moderate, High, Severe, No Travel
+        "severe_miles": 0.0,            // Severe + No Travel
+        "high_miles": 50.0,
+        "avg_risk": 0.12,               // mileage-weighted, 0–4
+        "max_level": 2,
+        "has_no_travel": false
+      },
+      "geometry": [[-87.63236, 41.88195], ...],             // [lon, lat], simplified (RDP 0.0005°)
+      "risk_segments": [                // one per consecutive checkpoint pair
+        {"start_mi": 0.0, "end_mi": 25.0, "level": 0, "coordinates": [[lon, lat], ...]}
+      ],
+      "checkpoints": [
+        {
+          "index": 0, "miles": 0.0, "lat": 41.88195, "lon": -87.63236,
+          "eta": "2026-12-19T06:00:00Z", "drive_seconds": 0, "elapsed_seconds": 0,
+          "weather": {"wind_mph": 5.1, "gust_mph": 8.3, "rain_in_hr": 0.0, "snow_in_hr": 0.0},
+          "risk": {
+            "level": 0, "label": "Low",
+            "wind_level": 0, "rain_level": 0, "snow_level": 0,   // wind_level after load rules
+            "drivers": [],              // factors at the checkpoint level: "wind" | "rain" | "snow"
+            "reasons": []               // e.g. "Gusts 45.4 mph + 35,000 lb load → No Travel", worst first
+          }
+        }
+      ]
+    }
+  ],
+  "corridor": [[[-87.632, 41.882], ...], ...],   // per route (rank order), about every 15 km: send to /api/heatmap/
+  "meta": {
+    "generated_at": "2026-12-18T09:00:00Z",
+    "wind_metric": "gusts",
+    "hos_applied": true,
+    "level_labels": ["Low", "Moderate", "High", "Severe", "No Travel"],
+    "timing_ms": {"routing": 3161, "weather": 1465, "total": 4819}
+  }
+}
+```
+
+Levels are integers 0–4 everywhere (`LOW=0 … NO_TRAVEL=4`); `meta.level_labels[level]` names them.
+
+### `POST /api/heatmap/`
+
+Request (JSON), sent after the plan has rendered:
+
+```jsonc
+{
+  "corridor": [[[-87.632, 41.882], ...], ...],   // from the plan response: ≤ 5 lines, ≤ 3,000 points, [lon, lat]
+  "depart_at": "2026-12-19T06:00:00Z",           // same rules as the plan
+  "load_lb": 35000
+}
+```
+
+Response 200:
+
+```jsonc
+{
+  "hours": [1797660000, ...],           // 49 unix timestamps (s): depart_at rounded down to the hour, +0 … +48 h
+  "points": [[-105.0, 39.5], ...],      // [lon, lat] lattice points, ≤ 250, sorted by lat then lon
+  "scores": [[0.42, 0.45, ...], ...],   // per point: 49 continuous scores 0.0–4.0, 2 decimals
+  "levels": [[0, 0, ...], ...],         // per point: 49 integer levels; floor(score) == level
+  "spacing_deg": 0.25                   // lattice spacing used
+}
+```
+
+### Errors
+
+Any status other than 200: `{"error": {"code": "...", "message": "...", "fields"?: {"path": ["..."]}}}`. Codes and statuses are listed under **Decisions → Errors**.
+
+### Other endpoints
+
+- `GET /api/health/` → `{"status": "ok"}`
+- `GET /api/geocode/?q=…` (3–256 characters) → `[{"name", "full_address", "lat", "lon"}]`, US and Canada, up to 5
 
 ## Conventions
 
@@ -202,7 +366,7 @@ Simplifications: no 14 h on-duty window (11 h driving + 0.5 h break fits in it a
 ```
 backend/
   config/            Django project (settings read from .env)
-  routing/           the app: urls.py, views.py, serializers.py, api_errors.py
+  routing/           the app: urls.py, views.py (thin), serializers.py (validation), api_errors.py (error shape)
     services/        routing, weather and risk logic
       risk.py        risk levels, checkpoint classification, route summary, ranking
       geo.py         distances, resampling, offsets, route overlap (pure)
@@ -213,8 +377,11 @@ backend/
       checkpoints.py checkpoints every 10/25/50 mi with drive time and ETA
       weather.py     Open-Meteo client: 0.1° cells, cache, chunked parallel fetch
       departure.py   departure-time window validation
+      plan.py        the plan: routes, checkpoints, weather, risk, ranking, response JSON
+      heatmap.py     corridor lattice and hourly 0-4 risk scores
     management/commands/try_routes.py       manual live check: routes
     management/commands/try_checkpoints.py  manual live check: checkpoints, weather, risk
+    management/commands/try_plan.py         manual live check: plan, recommendation, heatmap, payload sizes
     tests/           pytest tests (HTTP mocked with `responses`; conftest gives a fake token)
   pytest.ini
   requirements.txt
@@ -243,6 +410,7 @@ Backend (from `backend/`, PowerShell):
 .\.venv\Scripts\python.exe manage.py runserver  # API on http://localhost:8000
 .\.venv\Scripts\python.exe manage.py try_routes "Chicago, IL" "Denver, CO" --load 35000  # live Mapbox check
 .\.venv\Scripts\python.exe manage.py try_checkpoints "Chicago, IL" "Denver, CO" --load 35000 --interval 25 --depart 2026-12-19T06:00:00Z  # live weather + risk check
+.\.venv\Scripts\python.exe manage.py try_plan "Salt Lake City, UT" "Cheyenne, WY" --load 35000 --interval 25 --depart 2026-12-19T06:00:00Z  # plan + heatmap
 ```
 
 Frontend (from `frontend/`):

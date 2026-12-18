@@ -9,8 +9,11 @@ TEST_TOKEN = "pk.test-token-never-real"
 
 @pytest.fixture(autouse=True)
 def _isolated(settings) -> Iterator[None]:
-    """Every test gets a fake token and an empty cache."""
+    """Every test gets a fake token and an empty in-memory cache, whatever DEBUG says."""
     settings.MAPBOX_TOKEN = TEST_TOKEN
+    settings.CACHES = {
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "tests"}
+    }
     cache.clear()
     yield
     cache.clear()

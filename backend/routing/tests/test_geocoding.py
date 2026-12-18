@@ -89,7 +89,11 @@ def test_find_place_not_found(mocked: responses.RequestsMock) -> None:
 def test_geocode_endpoint_rejects_short_queries(client: Client, q: str) -> None:
     response = client.get("/api/geocode/", {"q": q})
     assert response.status_code == 400
-    assert "q" in response.json()
+    error = response.json()["error"]
+    assert error["code"] == "invalid_request"
+    # "" is caught as blank by DRF itself; the others by the 3-character rule.
+    assert error["message"] in ("Search: Enter at least 3 characters.", "Search: This field may not be blank.")
+    assert "q" in error["fields"]
 
 
 def test_geocode_endpoint_requires_q(client: Client) -> None:
@@ -112,10 +116,13 @@ def test_geocode_endpoint_without_token_hides_details(client: Client, settings) 
     settings.MAPBOX_TOKEN = ""
     response = client.get("/api/geocode/", {"q": "Chicago"})
     assert response.status_code == 503
-    assert response.json() == {"detail": "Routing service is not configured."}
+    assert response.json() == {
+        "error": {"code": "service_not_configured", "message": "Routing service is not configured."}
+    }
 
 
 def test_geocode_endpoint_upstream_failure(client: Client, mocked: responses.RequestsMock) -> None:
     mocked.get(GEOCODE_URL, status=503)
     response = client.get("/api/geocode/", {"q": "Chicago"})
-    assert response.status_code == 502
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "routing_unavailable"

@@ -7,6 +7,7 @@ environment variables always take precedence over the file.
 """
 
 import os
+import tempfile
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -67,6 +68,9 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
+    # Compress JSON responses (plan and heatmap shrink about 5-10x). Before anything that
+    # reads or writes the response body.
+    "django.middleware.gzip.GZipMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -99,12 +103,25 @@ DATABASES = {
 }
 
 # External API responses (geocoding, directions, forecasts) are cached here.
-CACHES = {
-    "default": {
-        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
-        "LOCATION": "routing",
+# Development: per-process memory. Production: files in a temp folder, so every gunicorn
+# worker shares the geocoding, route and weather caches. Room for thousands of weather cells.
+_CACHE_OPTIONS = {"MAX_ENTRIES": 20_000}
+if DEBUG:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "routing",
+            "OPTIONS": _CACHE_OPTIONS,
+        }
     }
-}
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+            "LOCATION": os.path.join(tempfile.gettempdir(), "truck-routing-cache"),
+            "OPTIONS": _CACHE_OPTIONS,
+        }
+    }
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [],

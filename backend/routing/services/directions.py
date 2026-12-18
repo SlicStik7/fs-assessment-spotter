@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -117,30 +118,44 @@ def _build_route_options(
 def _via_waypoint_routes(
     origin: LatLon, destination: LatLon, existing: list[Route], params: dict[str, str]
 ) -> list[Route]:
-    """Distinct routes through points offset from the fastest route's midpoint."""
+    """Distinct routes through points offset from the fastest route's midpoint.
+
+    Candidates go out in waves, one per offset size (left and right in parallel), so the
+    wait is one round trip per wave rather than per request. They are judged in the fixed
+    order 12% left, 12% right, 25% left, 25% right, so the result doesn't depend on timing.
+    """
     fastest = min(existing, key=lambda r: r.duration_seconds)
     midpoint = point_along(fastest.geometry, 0.5)
     straight_km = distance_km(origin.lonlat, destination.lonlat)
+    candidates = via_points(midpoint, origin.lonlat, destination.lonlat, straight_km)[:MAX_VIA_REQUESTS]
+    waves = [candidates[i : i + 2] for i in range(0, len(candidates), 2)]
     found: list[Route] = []
-    requests_made = 0
 
-    for via in via_points(midpoint, origin.lonlat, destination.lonlat, straight_km):
-        if len(existing) + len(found) >= TARGET_ROUTES or requests_made >= MAX_VIA_REQUESTS:
-            break
-        requests_made += 1
-        try:
-            data = _fetch([origin.lonlat, via, destination.lonlat], {**params, "alternatives": "false"})
-        except (mapbox.NoRouteFound, mapbox.UpstreamError) as exc:
-            logger.info("Skipping via point %s: %s", via, exc)
-            continue
-        if not data.get("routes"):
-            continue
-        candidate = parse_route(data["routes"][0], "via_waypoint")
-        if is_duplicate(candidate, existing + found):
-            logger.info("Dropping via-point route: it overlaps an existing route")
-            continue
-        found.append(candidate)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for wave in waves:
+            if len(existing) + len(found) >= TARGET_ROUTES:
+                break
+            results = list(pool.map(lambda via: _try_via(origin, via, destination, params), wave))
+            for candidate in results:
+                if candidate is None or len(existing) + len(found) >= TARGET_ROUTES:
+                    continue
+                if is_duplicate(candidate, existing + found):
+                    logger.info("Dropping via-point route: it overlaps an existing route")
+                    continue
+                found.append(candidate)
     return found
+
+
+def _try_via(origin: LatLon, via: LonLat, destination: LatLon, params: dict[str, str]) -> Route | None:
+    """The route through one via point, or None when that point gives no route."""
+    try:
+        data = _fetch([origin.lonlat, via, destination.lonlat], {**params, "alternatives": "false"})
+    except (mapbox.NoRouteFound, mapbox.UpstreamError) as exc:
+        logger.info("Skipping via point %s: %s", via, exc)
+        return None
+    if not data.get("routes"):
+        return None
+    return parse_route(data["routes"][0], "via_waypoint")
 
 
 def via_points(
