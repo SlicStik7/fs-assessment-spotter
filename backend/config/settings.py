@@ -46,6 +46,12 @@ MAPBOX_TOKEN = os.environ.get("MAPBOX_TOKEN", "")
 # Wind value the risk rules use: "gusts" (conservative, the default) or "sustained".
 RISK_WIND_METRIC = "gusts"
 
+# Geocoding is limited to these ISO 3166 alpha-2 countries (comma-separated).
+GEOCODE_COUNTRIES = "us,ca"
+
+# Empty tractor-trailer weight. Gross weight = load + tare, sent to Mapbox as max_weight.
+TRUCK_TARE_LB = 35_000
+
 
 # A stateless JSON API: no admin, auth, sessions or models.
 INSTALLED_APPS = [
@@ -101,6 +107,7 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "UNAUTHENTICATED_USER": None,
+    "EXCEPTION_HANDLER": "routing.api_errors.exception_handler",
 }
 
 

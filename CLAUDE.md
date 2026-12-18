@@ -135,6 +135,22 @@ Sort the routes by this key. Lower is better; the first route is recommended:
 - **Mapbox Directions + Geocoding.** The token is in the backend env var `MAPBOX_TOKEN`. **The token must never be sent to the browser.** The frontend talks only to our backend, and the backend calls Mapbox.
 - **Open-Meteo forecast.** No key. Send **all coordinates in one batched request**. Units: `wind_speed_unit=mph`, `precipitation_unit=inch`.
 
+### Mapbox decisions (checked against the docs, Dec 2026)
+
+- **Client** (`services/mapbox.py`) is the only code that reads `MAPBOX_TOKEN`. It uses a 10 s timeout and maps failures to `ConfigError` (no token, or HTTP 401/403), `LocationNotFound`, `NoRouteFound` (`NoRoute`/`NoSegment` codes, which Directions returns with HTTP 200) and `UpstreamError` (timeouts, connection errors, 429, 5xx, other 4xx). requests' exceptions embed the URL and therefore the token, so they are replaced (`from None`), never chained or logged. `routing/api_errors.py` turns these into JSON: 503 (config, with no details), 404, 422 and 502.
+- **Geocoding v6 forward** (`/search/geocode/v6/forward`), with `country=GEOCODE_COUNTRIES` (setting, `"us,ca"`), `limit` up to 10 and `autocomplete=true`. Queries are normalized (lower-case, whitespace collapsed, `;` removed, since Mapbox rejects it). At least 3 characters after normalizing, at most 256 (Mapbox's limit). Cached 24 h by normalized query, countries and limit. `GET /api/geocode/?q=` returns `[{name, full_address, lat, lon}]`.
+- **Directions profile `mapbox/driving`** with `geometries=geojson`, `overview=full`, `annotations=distance,duration`, `steps=false`. Segment arrays are per pair of geometry points (meters, seconds), concatenated across legs.
+- **Truck weight:** the driving profile supports `max_weight` in metric tons (0–100; Mapbox defaults to 2.5 t). We send gross weight = load + `TRUCK_TARE_LB` (setting, 35,000 lb), capped at 100 t. **Limitation:** this only avoids roads with posted weight limits, and Mapbox notes its coverage varies by region. `mapbox/driving` is still a car profile: it doesn't know truck routes, hazmat rules or truck speed limits. `max_height`/`max_width` exist but we don't send them (the brief has no height input).
+- **Departure:** `depart_at` (UTC, `YYYY-MM-DDThh:mm:ssZ`) is sent only when it is in the future, so Mapbox's time-dependent durations match the trip. A past or current time is left out.
+- **Cache key** for routes: origin and destination rounded to 4 decimals, load, **and the departure hour (UTC)**. The departure hour is in the key because `depart_at` changes the durations. TTL 1 h.
+- **Three routes:** the primary request uses `alternatives=true` (at most 2 alternatives, sometimes none). If fewer than 3 come back, we request via-waypoint routes:
+  - Via points sit at the fastest route's midpoint (by distance), offset perpendicular to the straight origin→destination line by 12% of the straight-line distance, then 25%. Order: 12% left, 12% right, 25% left, 25% right (left = left of the direction of travel).
+  - The via point goes in the middle of the coordinates with `waypoints=0;2`, so it is not a stop and the route stays one leg. Via requests use `alternatives=false`.
+  - At most 4 extra requests. `NoRoute`/`NoSegment` and upstream errors on an offset skip it.
+  - A candidate is dropped if over 85% of its length lies within 2 km of **any existing route** (union, so a route stitched from two existing ones is not "distinct"). Measured on up to 200 evenly spaced samples against the other routes densified to 0.5 km, using a grid index.
+  - Routes get ids A/B/C by duration, `source` `mapbox` or `via_waypoint`, and a label from the leg summaries. Mapbox writes them as "I 20 East, I 20", so each road is tidied ("I 20 East" → "I-20": interstates hyphenated, a trailing North/South/East/West(bound) dropped) and then de-duplicated. An empty summary falls back to "Route A". With fewer than 3 we return what we have, plus `fewer_than_three=true` and a `reason`.
+  - Via routes are not limited in extra time or distance; ranking (risk first, then duration) decides whether a detour is worth it.
+
 ## Conventions
 
 - All routing, weather and risk logic lives in the **backend** as **pure, type-hinted, tested Python functions** in the services package `backend/routing/services/`. Keep HTTP calls to external APIs separate from the logic, so the logic can be tested without the network.
@@ -154,9 +170,15 @@ Sort the routes by this key. Lower is better; the first route is recommended:
 ```
 backend/
   config/            Django project (settings read from .env)
-  routing/           the app: urls.py, views.py
+  routing/           the app: urls.py, views.py, serializers.py, api_errors.py
     services/        routing, weather and risk logic
-    tests/           pytest tests
+      risk.py        risk levels, checkpoint classification, route summary, ranking
+      geo.py         distances, resampling, offsets, route overlap (pure)
+      mapbox.py      Mapbox HTTP client and exceptions (only place the token is used)
+      geocoding.py   place search for autocomplete
+      directions.py  three route options, via-waypoint fill
+    management/commands/try_routes.py   manual live check
+    tests/           pytest tests (HTTP mocked with `responses`; conftest gives a fake token)
   pytest.ini
   requirements.txt
 frontend/
@@ -182,6 +204,7 @@ Backend (from `backend/`, PowerShell):
 ```powershell
 .\.venv\Scripts\python.exe -m pytest           # tests
 .\.venv\Scripts\python.exe manage.py runserver  # API on http://localhost:8000
+.\.venv\Scripts\python.exe manage.py try_routes "Chicago, IL" "Denver, CO" --load 35000  # live Mapbox check
 ```
 
 Frontend (from `frontend/`):
