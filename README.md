@@ -2,13 +2,13 @@
 
 A React + Django app that helps a truck driver pick the safest route. Enter an origin, a destination, a departure time and a load weight. The app asks Mapbox for three route options, places checkpoints every 10, 25 or 50 miles, and looks up the forecast at each checkpoint **for the hour the truck will actually be there**, with driver breaks included. It then scores each checkpoint with the brief's wind, rain, snow and load rules, and recommends the route with the fewest Severe and High miles, using travel time as the final tie-breaker.
 
-- **Live app:** _TODO: Vercel URL_
-- **API:** _TODO: Render URL_ (`/api/health/`)
+- **Live app:** https://fs-assessment-spotter-kappa.vercel.app
+- **API:** https://fs-assessment-spotter-3wwq.onrender.com ([`/api/health/`](https://fs-assessment-spotter-3wwq.onrender.com/api/health/))
 - **Walkthrough (Loom):** _TODO: Loom URL_
 
-![Salt Lake City to Cheyenne: the recommended route coloured by weather risk, with checkpoints, the other two routes in grey, and the route summary](docs/screenshot.png)
+![Salt Lake City to Cheyenne: the recommended route coloured by weather risk, with checkpoints, the other two routes in grey, and the weather heatmap along all three at +24 h](docs/screenshot.png)
 
-_Salt Lake City → Cheyenne, 35,000 lb. Every route crosses No Travel conditions near Laramie, so the app still ranks them but warns that the driver should consider delaying departure._
+_Salt Lake City → Cheyenne, 35,000 lb. Route B wins on High miles (100 vs 150). The route colours show the weather at the truck's ETA; the heatmap shows the whole corridor at the slider's hour, here 24 h after departure, with No Travel patches (purple) around Laramie._
 
 ## Contents
 
@@ -32,7 +32,7 @@ _Salt Lake City → Cheyenne, 35,000 lb. Every route crosses No Travel condition
 | Risk from the threshold and load rules | Every checkpoint gets a level (Low → No Travel) and the reasons behind it, e.g. "Gusts 47.0 mph + 35,000 lb load → No Travel". |
 | Recommend the best route (risk vs time) | Routes are ranked by Severe miles, High miles, average risk, then door-to-door time. The app explains why the winner beat the runner-up, and warns when every route crosses No Travel. |
 | Routes, checkpoints, risk levels, ETAs, summaries on a map | Every route is on the map. The selected one is coloured segment by segment and its checkpoints are coloured dots. Route cards show distance, drive time, door-to-door time, arrival, a risk bar by mileage, Severe+ and High miles, and average and max risk. The checkpoint list shows ETA, weather and reasons, and clicking one flies the map to it. |
-| Weather heatmap along the corridor, 0–48 h slider | **Backend done, frontend pending.** `POST /api/heatmap/` returns a 0–4 risk score for up to 250 grid points along all routes, for each of the 49 hours from departure. The map layer and slider are not built yet. |
+| Weather heatmap along the corridor, 0–48 h slider | A heatmap around all routes, loaded after the plan so the routes show first. The slider covers each hour from departure to +48 h in local time, with Play/Pause and a show/hide toggle. Colours are the same five risk colours as the routes ([details](#heatmap)). If it fails to load, a Retry button appears and the rest of the app keeps working. |
 
 ## Architecture
 
@@ -99,9 +99,14 @@ Load rules can only raise a level, never lower it. A load of exactly 30,000 or 4
 - **Weather cells of 0.1° (about 11 km).** Checkpoints are snapped to a 0.1° grid and each cell is fetched once, shared by all routes, the heatmap and later requests (cached 30 min). The forecast models behind it run at roughly 3–25 km, so finer sampling would add requests more than information.
 - **Missing data is an error, never "Low".** If the forecast has a gap at a needed hour, the API says weather is unavailable rather than guessing.
 
-### Heatmap score
+### Heatmap
 
-The heatmap needs a smooth colour scale, not 5 steps, so each value also gets its position inside its band. Examples: wind 30 mph is halfway through Moderate, 1.5; 40 mph with a load over 40,000 lb is Severe, 3.5. The worst factor wins, and `floor(score)` is always the level.
+`POST /api/heatmap/` scores up to 250 grid points within 60 km of the routes, for each of 49 hours. The heatmap needs a smooth colour scale, not 5 steps, so each value also gets its position inside its band. Examples: wind 30 mph is halfway through Moderate, 1.5; 40 mph with a load over 40,000 lb is Severe, 3.5. The worst factor wins, and `floor(score)` is always the level.
+
+On the map ([`heatmap.ts`](frontend/src/lib/heatmap.ts), [`HeatmapOverlay.tsx`](frontend/src/components/HeatmapOverlay.tsx)):
+
+- **Colours follow the score, not point density.** MapLibre's built-in `heatmap` layer adds up overlapping points, so many Low points close together would look Severe. We draw one soft-edged circle per grid point instead, and interpolate its colour between the risk colours. Scores under 0.3 are transparent.
+- **The slider never re-uploads data.** Each point carries all 49 scores, and moving the slider only changes which one the layer's colour and opacity read. No request is sent either.
 
 ## How the 3 routes are generated
 
@@ -161,7 +166,7 @@ npm run dev
 # from backend/: 359 tests, HTTP mocked, no token or network needed
 .\.venv\Scripts\python.exe -m pytest
 
-# from frontend/: 20 vitest tests, oxlint, then type-check + production build
+# from frontend/: 28 vitest tests, oxlint, then type-check + production build
 npm test
 npm run lint
 npm run build
@@ -190,7 +195,6 @@ Both apps document their variables in `.env.example`. The backend reads `backend
 
 ## Known limitations
 
-- **Heatmap UI not built yet.** The `/api/heatmap/` endpoint (grid, 49 hourly scores, tests) is finished, but the map overlay and its 0–48 h slider are still to do.
 - **Not a truck routing profile.** `mapbox/driving` is a car profile. `max_weight` only avoids roads with posted weight limits, and Mapbox's coverage of those varies by region. It doesn't know truck routes, low bridges, hazmat restrictions or truck speed limits, so drive times are car times.
 - **Simplified HOS.** See above: no 14 h window, weekly limits or sleeper splits, and no stops for fuel, meals or inspections.
 - **Weather is a model forecast at 0.1°**, hourly. It doesn't cover ice, freezing rain, fog or visibility, which the brief's rules leave out too. Mountain passes can be worse than their cell's average.
@@ -199,12 +203,11 @@ Both apps document their variables in `.env.example`. The backend reads `backend
 
 ## What I'd do next
 
-1. **Finish the heatmap layer:** a MapLibre heatmap fed by `/api/heatmap/` once the plan renders, with a 0–48 h slider. Switching hours only changes paint values, so dragging stays smooth.
-2. **A real truck-routing API** (HERE, TomTom or Trimble truck profiles): height, axle weight, hazmat and truck-legal roads, with truck speeds.
-3. **Full HOS rules:** the 14 h on-duty window, 60/70 h weekly limits and 34 h restart, sleeper-berth splits, and planned fuel and rest stops at real truck stops.
-4. **A commercial weather plan** with road-weather fields (ice, visibility, road surface temperature) and NWS alerts along the route.
-5. **"When should I leave?"** Re-run the plan for several departure times and suggest the earliest one without Severe miles. The weather is already cached for 16 days, so this is cheap.
-6. **Operations:** a paid instance (no sleep) with Redis for the cache, an uptime check, and end-to-end browser tests (Playwright) of the plan flow.
+1. **A real truck-routing API** (HERE, TomTom or Trimble truck profiles): height, axle weight, hazmat and truck-legal roads, with truck speeds.
+2. **Full HOS rules:** the 14 h on-duty window, 60/70 h weekly limits and 34 h restart, sleeper-berth splits, and planned fuel and rest stops at real truck stops.
+3. **A commercial weather plan** with road-weather fields (ice, visibility, road surface temperature) and NWS alerts along the route.
+4. **"When should I leave?"** Re-run the plan for several departure times and suggest the earliest one without Severe miles. The weather is already cached for 16 days, so this is cheap.
+5. **Operations:** a paid instance (no sleep) with Redis for the cache, an uptime check, and end-to-end browser tests (Playwright) of the plan flow.
 
 ## API contract
 

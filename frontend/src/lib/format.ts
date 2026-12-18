@@ -36,6 +36,19 @@ export function formatDateTime(iso: string, timeZone?: string): string {
   }).format(new Date(iso))
 }
 
+/** A forecast hour (unix seconds) on the heatmap slider: "+6 h · Sat 12:00 MST", 24-hour clock. */
+export function formatForecastHour(hour: number, unixSeconds: number, timeZone?: string): string {
+  const time = new Intl.DateTimeFormat('en-US', {
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    timeZoneName: 'short',
+    timeZone,
+  }).format(new Date(unixSeconds * 1000))
+  return `+${hour} h · ${time.replace(',', '')}`
+}
+
 const pad = (n: number) => String(n).padStart(2, '0')
 
 /** The next whole hour after `now`, as a datetime-local value ("2026-12-19T06:00"), in local time. */

@@ -1,4 +1,12 @@
-import type { ApiErrorBody, GeocodeResult, HealthResponse, PlanRequest, PlanResponse } from './types.ts'
+import type {
+  ApiErrorBody,
+  GeocodeResult,
+  HealthResponse,
+  HeatmapRequest,
+  HeatmapResponse,
+  PlanRequest,
+  PlanResponse,
+} from './types.ts'
 
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000').replace(/\/+$/, '')
 
@@ -80,4 +88,8 @@ export function geocode(query: string, signal?: AbortSignal): Promise<GeocodeRes
 
 export function planTrip(body: PlanRequest, signal?: AbortSignal): Promise<PlanResponse> {
   return postJson<PlanResponse>('/api/plan/', body, signal)
+}
+
+export function fetchHeatmap(body: HeatmapRequest, signal?: AbortSignal): Promise<HeatmapResponse> {
+  return postJson<HeatmapResponse>('/api/heatmap/', body, signal)
 }

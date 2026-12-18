@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatDateTime, formatDuration, formatMiles, localInputToIso, nextWholeHourInput } from './format.ts'
+import { formatDateTime, formatDuration, formatForecastHour, formatMiles, localInputToIso, nextWholeHourInput } from './format.ts'
 
 // vite.config.ts runs the tests in America/Denver (UTC−7 in winter, UTC−6 in summer).
 
@@ -40,6 +40,19 @@ describe('formatDateTime', () => {
 
   it('defaults to the local zone', () => {
     expect(spaces(formatDateTime('2026-12-19T06:00:00Z'))).toBe('Fri, Dec 18, 11:00 PM MST')
+  })
+})
+
+describe('formatForecastHour', () => {
+  const noonInDenver = Date.UTC(2026, 11, 19, 19) / 1000
+
+  it('shows the offset, weekday, 24-hour time and zone', () => {
+    expect(formatForecastHour(6, noonInDenver)).toBe('+6 h · Sat 12:00 MST')
+    expect(formatForecastHour(0, noonInDenver + 12 * 3600)).toBe('+0 h · Sun 00:00 MST')
+  })
+
+  it('uses a given time zone', () => {
+    expect(formatForecastHour(6, noonInDenver, 'America/Chicago')).toBe('+6 h · Sat 13:00 CST')
   })
 })
 

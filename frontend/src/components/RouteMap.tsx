@@ -15,6 +15,7 @@ import Map, {
 import type { Checkpoint, LonLat, PlanResponse, PlanRoute } from '../api/types.ts'
 import { formatDateTime } from '../lib/format.ts'
 import { levelColorExpression } from '../lib/risk.ts'
+import { HeatmapOverlay } from './HeatmapOverlay.tsx'
 import { LevelChip } from './LevelChip.tsx'
 import { RiskLegend } from './RiskLegend.tsx'
 
@@ -32,8 +33,10 @@ const CONTINENTAL_US: [LonLat, LonLat] = [
   [-125, 24],
   [-66.5, 49.5],
 ]
-const FIT_PADDING = { top: 48, bottom: 48, left: 48, right: 48 }
+// Extra room at the bottom for the heatmap panel.
+const FIT_PADDING = { top: 48, bottom: 112, left: 48, right: 48 }
 
+const ROUTES_OTHER = 'routes-other' // the lowest of our line layers: the heatmap goes below it
 const ROUTE_HIT = 'route-hit'
 const CHECKPOINTS = 'checkpoints'
 const INTERACTIVE_LAYERS = [ROUTE_HIT, CHECKPOINTS]
@@ -43,7 +46,7 @@ type LineLayer = Omit<LineLayerSpecification, 'source'>
 type CircleLayer = Omit<CircleLayerSpecification, 'source'>
 
 const otherRoutesLayer: LineLayer = {
-  id: 'routes-other',
+  id: ROUTES_OTHER,
   type: 'line',
   layout: { 'line-cap': 'round', 'line-join': 'round' },
   paint: { 'line-color': '#64748b', 'line-width': 3, 'line-opacity': 0.7 },
@@ -166,6 +169,7 @@ export function RouteMap({ plan, selectedRoute, focused, onSelectRoute, onFocusC
             <Layer {...checkpointLayer} />
           </Source>
         )}
+        {plan && <HeatmapOverlay key={plan.meta.generated_at} plan={plan} beforeId={ROUTES_OTHER} />}
 
         {plan && (
           <>

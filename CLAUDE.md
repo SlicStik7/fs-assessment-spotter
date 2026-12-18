@@ -181,6 +181,9 @@ Status codes and error codes are listed in [`docs/API.md` → Errors](docs/API.m
 - **maplibre-gl 6 worker:** maplibre looks for `maplibre-gl-worker.mjs` next to its own module, which neither Vite's dev pre-bundle nor the production build provides. `RouteMap.tsx` imports the worker with `?url`, loads maplibre lazily (its own 1 MB chunk), calls `setWorkerUrl` on it and passes it to `<Map mapLib>`. `vite.config.ts` pre-bundles `maplibre-gl` and `react-map-gl/maplibre` together (`optimizeDeps.include`) so both use one maplibre instance.
 - **Colours and labels** for risk levels live only in `src/lib/risk.ts`: Low `#16a34a`, Moderate `#eab308`, High `#f97316`, Severe `#dc2626`, No Travel `#7e22ce`.
 - **Map layers** are GeoJSON layers built with `useMemo`: unselected routes are thin and grey, with a wide invisible hit layer for clicking. The selected route is drawn from `risk_segments` as **one** line layer with a data-driven colour; checkpoints are one circle layer. Only the origin and destination are DOM markers.
+- **Heatmap layer** (`HeatmapOverlay.tsx`, rendered inside `<Map>` and keyed by plan, so hour changes re-render only the overlay): one GeoJSON **circle** layer, never MapLibre's `heatmap` type, whose colours come from point density. Each grid point carries `s0`…`s48` and `r0`, its radius in pixels at zoom 0 (0.8 × `spacing_deg`, divided by cos(latitude) for Mercator). Colour interpolates the score through the risk colours; blur 0.6, opacity 0.45, scores under 0.3 transparent; drawn below `routes-other`.
+  - Moving the slider only changes the paint (`heatmapPaint(hour)`). The GeoJSON is uploaded once per plan.
+  - The source has `maxzoom: 1`: MapLibre skips circles centred in off-screen tiles, which would cut holes when zoomed in. At zoom 1 one tile holds all of North America.
 - **Camera:** fit all routes after a plan; fit the selected route when the user picks another; fly to a checkpoint clicked in the list.
 - **Times** are shown in the browser's time zone with its short name. The departure input is a `datetime-local` value sent with the browser's offset.
 - **Place inputs:** a picked suggestion sends `{lat, lon, name}`, typed text sends `{query}`. Suggestions are fetched only when the user types (300 ms debounce), never when an example fills the form.
@@ -275,11 +278,13 @@ frontend/
     api/types.ts     types mirroring the API contract
     api/client.ts    fetch wrapper (VITE_API_BASE_URL), ApiError from our error shape
     lib/risk.ts      risk colours and labels (shared with the heatmap)
+    lib/heatmap.ts   heatmap response -> GeoJSON, circle paint for one hour
     lib/format.ts    miles, durations, local times, datetime-local -> ISO
     lib/place.ts     place input value -> {lat, lon, name} or {query}
     lib/styles.ts    shared input classes
     components/      PlanForm, PlaceField (autocomplete), RecommendationBanner, RouteCard,
-                     CheckpointList, LevelChip, RiskLegend, RouteMap
+                     CheckpointList, LevelChip, RiskLegend, RouteMap,
+                     HeatmapOverlay (heatmap layer, 0-48 h slider, play, toggle)
     **/*.test.ts     vitest tests for the pure helpers
 docs/
   API.md             the API contract
