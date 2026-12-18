@@ -124,6 +124,27 @@ Sort the routes by this key. Lower is better; the first route is recommended:
 - The explanation comes from the first key where the winner and runner-up differ.
 - If every route contains NO_TRAVEL, we still rank and recommend the best of them, but set `travel_advised = false` with the warning "All routes cross No Travel conditions — consider delaying departure."
 
+### Checkpoints and ETAs
+
+- `build_checkpoints(route, interval_miles, depart_at, apply_hos)`, with `interval_miles` 10, 25 or 50. Checkpoints sit at mile 0, every `interval_miles`, and at the destination (no duplicate when the route length is an exact multiple).
+- Distances and drive times come from the Mapbox per-segment annotations, not from re-measuring the geometry, so the last checkpoint's drive time equals Mapbox's duration. Position and drive time are interpolated linearly within a segment.
+- `eta` = `depart_at` + `elapsed_seconds`, in UTC. `elapsed_seconds` includes the HOS breaks when `apply_hos` is on, otherwise it equals `drive_seconds`.
+
+### Hours of service (HOS)
+
+A 15 h drive can't happen in one go, so ETAs include the driver's breaks (`services/hos.py`, `drive_to_elapsed`). A simplified US property-carrying model:
+
+- a 30-minute break after 8 h of cumulative driving;
+- a 10 h off-duty reset after 11 h of driving, which restarts both counters. An 11 h shift therefore has exactly one break, at 8 h.
+- A break or reset is taken only when driving continues past the limit: arriving after exactly 8 h (or 11 h) of driving adds nothing first.
+- Default on: `APPLY_HOS_BREAKS = True` in `config/settings.py`. Plan requests can override it.
+
+Simplifications: no 14 h on-duty window (11 h driving + 0.5 h break fits in it anyway); no 60/70 h weekly limit or 34 h restart; no sleeper-berth split; no time for fuel, loading or inspections; the driver starts fully rested; breaks are taken exactly at the limit, wherever the truck is.
+
+### Departure window
+
+`validate_departure` (`services/departure.py`) accepts a timezone-aware departure from now − 1 h to now + 5 days (both inclusive) and returns it in UTC. Otherwise it raises `InvalidDeparture` (a `ValueError`) with a message naming the allowed window. Five days keeps the trip plus the 48 h heatmap inside Open-Meteo's 16-day forecast.
+
 ## Stack
 
 - **Backend:** Django 5 (pinned to the 5.2 LTS line) + Django REST Framework, in `/backend`. Python virtual env at `backend/.venv` (we develop on Windows).
@@ -133,7 +154,7 @@ Sort the routes by this key. Lower is better; the first route is recommended:
 ## External APIs
 
 - **Mapbox Directions + Geocoding.** The token is in the backend env var `MAPBOX_TOKEN`. **The token must never be sent to the browser.** The frontend talks only to our backend, and the backend calls Mapbox.
-- **Open-Meteo forecast.** No key. Send **all coordinates in one batched request**. Units: `wind_speed_unit=mph`, `precipitation_unit=inch`.
+- **Open-Meteo forecast.** No key. Many coordinates per request (chunks of up to 100). Units: `wind_speed_unit=mph`, `precipitation_unit=inch`.
 
 ### Mapbox decisions (checked against the docs, Dec 2026)
 
@@ -150,6 +171,17 @@ Sort the routes by this key. Lower is better; the first route is recommended:
   - A candidate is dropped if over 85% of its length lies within 2 km of **any existing route** (union, so a route stitched from two existing ones is not "distinct"). Measured on up to 200 evenly spaced samples against the other routes densified to 0.5 km, using a grid index.
   - Routes get ids A/B/C by duration, `source` `mapbox` or `via_waypoint`, and a label from the leg summaries. Mapbox writes them as "I 20 East, I 20", so each road is tidied ("I 20 East" → "I-20": interstates hyphenated, a trailing North/South/East/West(bound) dropped) and then de-duplicated. An empty summary falls back to "Route A". With fewer than 3 we return what we have, plus `fewer_than_three=true` and a `reason`.
   - Via routes are not limited in extra time or distance; ranking (risk first, then duration) decides whether a detour is worth it.
+
+### Open-Meteo decisions (checked against the docs, Dec 2026)
+
+- **Request:** `/v1/forecast` with comma-separated `latitude`/`longitude`, `hourly=wind_speed_10m,wind_gusts_10m,rain,showers,snowfall`, `wind_speed_unit=mph`, `precipitation_unit=inch`, `timezone=GMT`, `timeformat=unixtime`, `past_hours=2`, `forecast_hours=384` (the maximum, 16 days). Several locations come back as a JSON list in request order; one location comes back as an object. Errors are HTTP 400 with `{"error": true, "reason": ...}`.
+- **Rates:** rain rate = `rain` + `showers` (Open-Meteo's `rain` excludes convective showers). Snow rate = `snowfall` (inches of snow, not water equivalent, as the brief's thresholds assume). Both are sums over the **preceding hour**, so they are used directly as in/hr. `wind_gusts_10m` is the preceding hour's maximum; `wind_speed_10m` is instantaneous.
+- **ETA → forecast hour: round UP** to the next whole hour (14:20 → 15:00; exactly 14:00 stays 14:00), because the value stamped 15:00 covers 14:00–15:00, the time just before it.
+- **Cells:** points are rounded to 0.1° (about 11 km, half-up) and each unique cell is fetched once, across all routes and the heatmap.
+- **Cache:** each cell's hourly series for 30 min, keyed by cell and the current UTC hour. Only missing cells are fetched.
+- **Fetching:** chunks of up to 100 locations, at most 4 requests in parallel, 15 s timeout. Measured: about 1.1–1.4 s and 106 KB (compressed) for 100 locations × 386 h when warm; cold starts take 4–6 s.
+- **Missing data:** the last few hours of the 16-day range are null in practice. A null value at a needed hour, an ETA outside the series, timeouts, HTTP errors and malformed responses all raise `WeatherUnavailable` with a clear message. Missing data is never treated as Low.
+- `get_samples([(lat, lon, eta), ...])` returns `WeatherSample`s in input order. `get_hourly_series(cells, start, hours)` returns `hours` consecutive samples per cell from the forecast hour covering `start`, for the heatmap.
 
 ## Conventions
 
@@ -177,7 +209,12 @@ backend/
       mapbox.py      Mapbox HTTP client and exceptions (only place the token is used)
       geocoding.py   place search for autocomplete
       directions.py  three route options, via-waypoint fill
-    management/commands/try_routes.py   manual live check
+      hos.py         hours-of-service breaks: drive time -> elapsed time
+      checkpoints.py checkpoints every 10/25/50 mi with drive time and ETA
+      weather.py     Open-Meteo client: 0.1° cells, cache, chunked parallel fetch
+      departure.py   departure-time window validation
+    management/commands/try_routes.py       manual live check: routes
+    management/commands/try_checkpoints.py  manual live check: checkpoints, weather, risk
     tests/           pytest tests (HTTP mocked with `responses`; conftest gives a fake token)
   pytest.ini
   requirements.txt
@@ -205,6 +242,7 @@ Backend (from `backend/`, PowerShell):
 .\.venv\Scripts\python.exe -m pytest           # tests
 .\.venv\Scripts\python.exe manage.py runserver  # API on http://localhost:8000
 .\.venv\Scripts\python.exe manage.py try_routes "Chicago, IL" "Denver, CO" --load 35000  # live Mapbox check
+.\.venv\Scripts\python.exe manage.py try_checkpoints "Chicago, IL" "Denver, CO" --load 35000 --interval 25 --depart 2026-12-19T06:00:00Z  # live weather + risk check
 ```
 
 Frontend (from `frontend/`):

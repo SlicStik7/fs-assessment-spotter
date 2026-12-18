@@ -52,6 +52,10 @@ GEOCODE_COUNTRIES = "us,ca"
 # Empty tractor-trailer weight. Gross weight = load + tare, sent to Mapbox as max_weight.
 TRUCK_TARE_LB = 35_000
 
+# Add US hours-of-service breaks (30 min after 8 h driving, 10 h reset after 11 h) to ETAs.
+# Default for plan requests, which can override it.
+APPLY_HOS_BREAKS = True
+
 
 # A stateless JSON API: no admin, auth, sessions or models.
 INSTALLED_APPS = [
